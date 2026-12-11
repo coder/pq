@@ -776,6 +776,10 @@ func (l *Listener) closed() bool {
 }
 
 func (l *Listener) connect() error {
+	if l.closed() {
+		return errListenerClosed
+	}
+
 	notificationChan := make(chan *Notification, 32)
 	cn, err := newDialListenerConn(l.dialer, l.connector, l.name, notificationChan)
 	if err != nil {
@@ -784,6 +788,13 @@ func (l *Listener) connect() error {
 
 	l.lock.Lock()
 	defer l.lock.Unlock()
+
+	// Close does not wait for a connection attempt, so it can finish while
+	// one is in flight.
+	if l.isClosed {
+		cn.Close()
+		return errListenerClosed
+	}
 
 	err = l.resync(cn, notificationChan)
 	if err != nil {
