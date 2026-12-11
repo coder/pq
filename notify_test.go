@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"runtime"
 	"sync"
@@ -548,6 +549,158 @@ func TestListenerClose(t *testing.T) {
 	err = l.Close()
 	if err != errListenerClosed {
 		t.Fatalf("expected errListenerClosed; got %v", err)
+	}
+}
+
+// gateDialer holds each connection attempt until the test lets it continue,
+// and reports when a connection it opened is closed.
+type gateDialer struct {
+	// dialing receives a value when a connection attempt starts.
+	dialing chan struct{}
+	// proceed lets the held connection attempt continue.
+	proceed chan struct{}
+	// closed receives a value when a connection is closed.
+	closed chan struct{}
+}
+
+func newGateDialer() *gateDialer {
+	return &gateDialer{
+		dialing: make(chan struct{}),
+		proceed: make(chan struct{}),
+		closed:  make(chan struct{}, 1),
+	}
+}
+
+func (d *gateDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialTimeout(network, address, 0)
+}
+
+func (d *gateDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	d.dialing <- struct{}{}
+	<-d.proceed
+	c, err := net.DialTimeout(network, address, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return &gateConn{Conn: c, closed: d.closed}, nil
+}
+
+type gateConn struct {
+	net.Conn
+	closed chan<- struct{}
+}
+
+func (c *gateConn) Close() error {
+	// A connection can be closed more than once.
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.Conn.Close()
+}
+
+func expectDial(t *testing.T, d *gateDialer) error {
+	select {
+	case <-d.dialing:
+		return nil
+	case <-time.After(1500 * time.Millisecond):
+		return fmt.Errorf("timeout waiting for a connection attempt")
+	}
+}
+
+func expectNotifyClosed(t *testing.T, ch <-chan *Notification) error {
+	select {
+	case n, ok := <-ch:
+		if ok {
+			return fmt.Errorf("unexpected notification %v", n)
+		}
+		return nil
+	case <-time.After(1500 * time.Millisecond):
+		return fmt.Errorf("timeout waiting for Notify to close")
+	}
+}
+
+func TestListenerCloseWhileDisconnected(t *testing.T) {
+	d := newGateDialer()
+	eventch := make(chan ListenerEventType, 16)
+	disconnected := make(chan struct{})
+	closed := make(chan struct{})
+	l := NewDialListener(d, testConninfo(""), 20*time.Millisecond, time.Hour, func(et ListenerEventType, err error) {
+		eventch <- et
+		if et == ListenerEventDisconnected {
+			// The Listener waits to reconnect once this returns, so hold
+			// it here until Close has run.
+			close(disconnected)
+			<-closed
+		}
+	})
+	defer l.Close()
+
+	err := expectDial(t, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.proceed <- struct{}{}
+	err = expectEvent(t, eventch, ListenerEventConnected)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := l.cn.ExecSimpleQuery("SELECT pg_terminate_backend(pg_backend_pid())")
+	if ok {
+		t.Fatalf("could not kill the connection: %v", err)
+	}
+	if err != io.EOF {
+		t.Fatalf("unexpected error %v", err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timeout waiting for the connection to be lost")
+	}
+
+	err = l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(closed)
+
+	select {
+	case <-d.dialing:
+		t.Fatal("Listener tried to connect after Close")
+	case n, ok := <-l.Notify:
+		if ok {
+			t.Fatalf("unexpected notification %v", n)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timeout waiting for Notify to close")
+	}
+}
+
+func TestListenerCloseWhileConnecting(t *testing.T) {
+	d := newGateDialer()
+	l := NewDialListener(d, testConninfo(""), 20*time.Millisecond, time.Hour, nil)
+	defer l.Close()
+
+	// Close while the dialer holds the first connection attempt.
+	err := expectDial(t, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.proceed <- struct{}{}
+
+	select {
+	case <-d.closed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timeout waiting for the connection to be closed")
+	}
+	err = expectNotifyClosed(t, l.Notify)
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
